@@ -32,26 +32,40 @@ renderer responsibilities.
 
 ## Install
 
-> [!IMPORTANT]
-> This README documents the unreleased `0.2.0` API on `main`. npm's
-> `latest` tag still resolves to legacy `0.1.1`, which is incompatible with
-> the examples below. Do not use the unversioned install command for this API
-> until `0.2.0` is published.
-
-After `0.2.0` is published:
+The examples use the `0.2.x` API. Install it with either package manager.
 
 ```sh
-bun add @naviary-sanctuary/kinship
+bun add @naviary-sanctuary/kinship@^0.2.1
 ```
 
 ```sh
-npm install @naviary-sanctuary/kinship
+npm install @naviary-sanctuary/kinship@^0.2.1
 ```
 
 Run the package on Node.js 20 or newer or Bun 1.2 or newer. The published
 package is ESM-only; use `import` rather than `require()`.
 
-## Usage
+## Quick start
+
+Save this as `pedigree.mjs` and run `node pedigree.mjs` or `bun pedigree.mjs`.
+
+```js
+import { Kinship } from '@naviary-sanctuary/kinship';
+
+const result = new Kinship([{ id: 'rio' }, { id: 'luna' }, { id: 'pip', fatherId: 'rio', motherId: 'luna' }]).build();
+
+if (result.ok) {
+  console.log(result.graph.nodes.length, result.graph.edges.length); // 4 3
+}
+result.issues.forEach((issue) => console.error(issue.severity, issue.code, issue.message));
+```
+
+The graph contains three birds and one family junction. If you omit Luna's
+record but keep Pip's `motherId`, the graph still includes Luna and reports an
+`UNRESOLVED_INDIVIDUAL` warning. If you set Pip's `fatherId` to `'pip'`,
+`ok` becomes `false` and the `SELF_PARENT` issue identifies the field to correct.
+
+## Using backend entities
 
 Existing backend entities can be passed directly because the input contract is
 structural:
@@ -94,12 +108,6 @@ return {
 build still validates the complete cross-record pedigree invariants described
 below, so a server entity that can exist in storage is not automatically a
 valid Kinship input.
-
-When explicit Pair data is not needed, a Parrot array is enough:
-
-```ts
-const result = new Kinship(parrots).build();
-```
 
 Only topology fields are returned. ORM entities are never copied into the
 graph, so private events, audit fields, notes, files, and other internal data
@@ -250,6 +258,11 @@ Issue arrays are deterministic for a given input. `inputIndex` refers to the
 caller's original array, so reordering invalid input intentionally changes that
 location metadata.
 
+Once the input records pass structural validation, one build reports both role
+conflicts and biological cycles. Use `individualId` or `pairId` to find the
+record. When one role field conflicts, `field` identifies it. For a cycle,
+`path` follows the parent links back to the starting individual.
+
 ## Production boundary
 
 `build()` is synchronous and in-memory. Normal UUID-sized records scale close
@@ -263,8 +276,8 @@ At an API or import boundary:
 - run very large imports in a worker or background job instead of a
   latency-sensitive request handler;
 - do not log complete issue arrays when identifiers are sensitive;
-- serialize or log only the `build()` result or its graph, never the `Kinship`
-  instance, because the instance retains the complete source input;
+- serialize the `build()` result or its graph. The engine stores source entities
+  in a private field that ordinary JSON serialization and object spread omit;
 - scope or paginate data before sending very large graphs to a browser; and
 - pass plain records or normal domain entities. Proxies and throwing getters
   are outside the supported input boundary.

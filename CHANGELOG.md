@@ -4,10 +4,23 @@ All notable changes are documented here. This project follows Semantic
 Versioning, with the usual pre-1.0 allowance for breaking changes in minor
 versions.
 
-## [Unreleased]
+## [0.2.1] - 2026-11-29
+
+### Fixed
+
+- Kept source entities private during engine serialization and object spread.
+- Read each topology field once per build so domain entity getters supply the
+  same values for validation and graph construction.
+- Included cycles alongside cross-record role conflicts and identified the
+  records involved in conflicting declarations.
+- Published the same tarball installed and tested by the release workflow.
+- Updated the development formatter to remove two advisories in its worker
+  dependency.
 
 ### Documentation
 
+- Corrected the installation guide for the published `0.2.x` API and added a
+  runnable pedigree example with warning and error cases.
 - Clarified that direct domain-entity input remains subject to Kinship's
   cross-record invariants.
 - Documented caller-owned active/history Pair selection and the requirement to
