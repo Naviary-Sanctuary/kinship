@@ -364,6 +364,47 @@ describe('Kinship', () => {
     ]);
   });
 
+  test('reports cycles and identifies both source records for independent role conflicts in one build', () => {
+    const parrots = [
+      { id: 'cycle-a', fatherId: 'cycle-b' },
+      { id: 'cycle-b', fatherId: 'cycle-a' },
+      { id: 'first-child', fatherId: 'parent' },
+      { id: 'second-child', motherId: 'parent' },
+      { id: 'parent' },
+      { id: 'partner-a' },
+      { id: 'partner-b' },
+      { id: 'partner-c' },
+    ];
+    const pairs = [
+      { id: 'first-pair', maleId: 'partner-a', femaleId: 'partner-b' },
+      { id: 'second-pair', maleId: 'partner-c', femaleId: 'partner-a' },
+    ];
+    const result = new Kinship({ parrots, pairs }).build();
+
+    expect(result.ok).toBe(false);
+    expect(result.issues).toHaveLength(3);
+    expect(result.issues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'PARENTAGE_CYCLE', relatedIds: ['cycle-a', 'cycle-b'] }),
+        expect.objectContaining({
+          code: 'PARENT_ROLE_CONFLICT',
+          individualId: 'second-child',
+          field: 'motherId',
+          relatedIds: ['parent'],
+          message: expect.stringContaining('"first-child"'),
+        }),
+        expect.objectContaining({
+          code: 'PAIR_ROLE_CONFLICT',
+          pairId: 'second-pair',
+          field: 'femaleId',
+          relatedIds: ['partner-a'],
+          message: expect.stringContaining('"first-pair"'),
+        }),
+      ]),
+    );
+    expect(new Kinship({ parrots: parrots.toReversed(), pairs: pairs.toReversed() }).build()).toEqual(result);
+  });
+
   test('rejects duplicate ids, self relations, and ambiguous parents', () => {
     const duplicateParrot = new Kinship([{ id: 'same' }, { id: 'same' }]).build();
     const selfParent = new Kinship([{ id: 'self', fatherId: 'self' }]).build();
@@ -604,6 +645,8 @@ describe('Kinship', () => {
       expect.objectContaining({
         severity: 'error',
         pairId: 'pair',
+        field: 'femaleId',
+        message: expect.stringContaining('"child"'),
         relatedIds: ['father'],
       }),
     ]);
@@ -727,6 +770,57 @@ describe('Kinship', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error('Expected a graph.');
     expect(result.graph.nodes).toHaveLength(3);
+  });
+
+  test('keeps source records private while reading current input on each build', () => {
+    const parrots = [{ id: 'first', internalNote: 'sensitive', counter: 1n }];
+    const engine = new Kinship(parrots);
+    const first = engine.build();
+    parrots.push({ id: 'second', internalNote: 'sensitive', counter: 2n });
+    const second = engine.build();
+
+    expect(Object.keys(engine)).toEqual([]);
+    expect(JSON.stringify(engine)).toBe('{}');
+    if (!first.ok || !second.ok) throw new Error('Expected both builds to succeed.');
+    expect(first.graph.nodes).toHaveLength(1);
+    expect(second.graph.nodes).toHaveLength(2);
+  });
+
+  test('validates and uses the same value when domain entities expose fields as accessors', () => {
+    const reads = { parrots: 0, pairs: 0, parrotId: 0, pairId: 0, gender: 0 };
+    class Bird {
+      get id() {
+        return `bird-${++reads.parrotId}`;
+      }
+      get gender() {
+        reads.gender += 1;
+        return 'male' as const;
+      }
+    }
+
+    const result = new Kinship({
+      get parrots() {
+        reads.parrots += 1;
+        return [new Bird(), { id: 'mate' }];
+      },
+      get pairs() {
+        reads.pairs += 1;
+        return [
+          {
+            get id() {
+              return `pair-${++reads.pairId}`;
+            },
+            maleId: 'bird-1',
+            femaleId: 'mate',
+          },
+        ];
+      },
+    }).build();
+
+    if (!result.ok) throw new Error('Expected a graph.');
+    expect(result.issues).toEqual([]);
+    expect(result.graph.nodes).toContainEqual(expect.objectContaining({ kind: 'family', pairIds: ['pair-1'] }));
+    expect(reads).toEqual({ parrots: 1, pairs: 1, parrotId: 1, pairId: 1, gender: 1 });
   });
 
   test('excludes arbitrary entity fields and always returns JSON-safe topology', () => {

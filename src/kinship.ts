@@ -73,7 +73,11 @@ export class Kinship<
   TParrot extends KinshipParrotInput = KinshipParrotInput,
   TPair extends KinshipPairInput = KinshipPairInput,
 > {
-  constructor(private readonly input: readonly TParrot[] | KinshipInput<TParrot, TPair>) {}
+  readonly #input: readonly TParrot[] | KinshipInput<TParrot, TPair>;
+
+  constructor(input: readonly TParrot[] | KinshipInput<TParrot, TPair>) {
+    this.#input = input;
+  }
 
   build(): BuildKinshipResult {
     const validated = this.validateInput();
@@ -187,7 +191,7 @@ export class Kinship<
       }
     });
 
-    const parentRoleByIndividualId = new Map<string, PartnerRole>();
+    const firstChildByParentId = new Map<string, NormalizedParrot>();
     const familiesById = new Map<GraphNodeId, MutableFamily>();
 
     validated.parrots.forEach((parrot) => {
@@ -219,43 +223,38 @@ export class Kinship<
         } satisfies MutableFamily);
 
       const expectedPartners = [
-        parrot.fatherId ? ({ role: 'male', individualId: parrot.fatherId } as const) : undefined,
-        parrot.motherId ? ({ role: 'female', individualId: parrot.motherId } as const) : undefined,
-      ].filter(
-        (
-          partner,
-        ): partner is {
-          readonly role: PartnerRole;
-          readonly individualId: string;
-        } => partner !== undefined,
-      );
+        parrot.fatherId ? ({ field: 'fatherId', individualId: parrot.fatherId } as const) : undefined,
+        parrot.motherId ? ({ field: 'motherId', individualId: parrot.motherId } as const) : undefined,
+      ].filter((partner) => partner !== undefined);
 
       const conflictingPartners = expectedPartners.filter((partner) => {
-        const currentRole = parentRoleByIndividualId.get(partner.individualId);
-        return currentRole !== undefined && currentRole !== partner.role;
+        const firstChild = firstChildByParentId.get(partner.individualId);
+        return firstChild !== undefined && firstChild[partner.field] !== partner.individualId;
       });
 
       if (conflictingPartners.length > 0) {
+        const declarations = conflictingPartners.map(({ field, individualId }) => {
+          const child = firstChildByParentId.get(individualId)!;
+          return `"${individualId}" is listed as ${field === 'fatherId' ? 'mother' : 'father'} of "${child.id}"`;
+        });
         issues.push({
           severity: 'error',
           code: 'PARENT_ROLE_CONFLICT',
-          message: `Parent roles on "${parrot.id}" conflict with earlier father or mother declarations.`,
+          message: `Parent roles on "${parrot.id}" conflict with recorded parentage because ${declarations.join(' and ')}.`,
           individualId: parrot.id,
+          ...(conflictingPartners.length === 1 ? { field: conflictingPartners[0]!.field } : {}),
           relatedIds: conflictingPartners.map((partner) => partner.individualId).sort(),
         });
       }
 
       expectedPartners.forEach((partner) => {
-        const currentRole = parentRoleByIndividualId.get(partner.individualId);
-        if (currentRole === undefined) {
-          parentRoleByIndividualId.set(partner.individualId, partner.role);
-        }
-        if (currentRole === undefined || currentRole === partner.role) {
-          if (partner.role === 'male') {
-            family.maleId = partner.individualId;
-          } else {
-            family.femaleId = partner.individualId;
-          }
+        const firstChild = firstChildByParentId.get(partner.individualId);
+        if (firstChild && firstChild[partner.field] !== partner.individualId) return;
+        if (!firstChild) firstChildByParentId.set(partner.individualId, parrot);
+        if (partner.field === 'fatherId') {
+          family.maleId = partner.individualId;
+        } else {
+          family.femaleId = partner.individualId;
         }
       });
 
@@ -267,7 +266,7 @@ export class Kinship<
       familiesById.set(familyId, family);
     });
 
-    const pairRoleByIndividualId = new Map<string, PartnerRole>();
+    const firstPairByPartnerId = new Map<string, NormalizedPair>();
 
     validated.pairs.forEach((pair) => {
       const partnerIds = [pair.maleId, pair.femaleId].sort();
@@ -284,57 +283,62 @@ export class Kinship<
         } satisfies MutableFamily);
 
       const declaredPartners = [
-        { role: 'male', individualId: pair.maleId },
-        { role: 'female', individualId: pair.femaleId },
+        { field: 'maleId', parentField: 'fatherId', individualId: pair.maleId },
+        { field: 'femaleId', parentField: 'motherId', individualId: pair.femaleId },
       ] as const;
       const pairRoleConflicts = declaredPartners.filter((partner) => {
-        const currentRole = pairRoleByIndividualId.get(partner.individualId);
-        return currentRole !== undefined && currentRole !== partner.role;
+        const firstPair = firstPairByPartnerId.get(partner.individualId);
+        return firstPair !== undefined && firstPair[partner.field] !== partner.individualId;
       });
       const parentageRoleConflicts = declaredPartners.filter((partner) => {
-        const currentRole = parentRoleByIndividualId.get(partner.individualId);
-        return currentRole !== undefined && currentRole !== partner.role;
+        const firstChild = firstChildByParentId.get(partner.individualId);
+        return firstChild !== undefined && firstChild[partner.parentField] !== partner.individualId;
       });
       const hasFamilyRoleConflict = declaredPartners.some((partner) => {
-        const currentId = partner.role === 'male' ? family.maleId : family.femaleId;
+        const currentId = family[partner.field];
         return currentId !== undefined && currentId !== partner.individualId;
       });
 
       if (pairRoleConflicts.length > 0) {
+        const declarations = pairRoleConflicts.map(({ field, individualId }) => {
+          const firstPair = firstPairByPartnerId.get(individualId)!;
+          return `"${individualId}" is listed as ${field === 'maleId' ? 'female' : 'male'} on Pair "${firstPair.id}"`;
+        });
         issues.push({
           severity: 'error',
           code: 'PAIR_ROLE_CONFLICT',
-          message: `Pair "${pair.id}" conflicts with earlier male or female Pair declarations.`,
+          message: `Pair "${pair.id}" conflicts with recorded Pair roles because ${declarations.join(' and ')}.`,
           pairId: pair.id,
+          ...(pairRoleConflicts.length === 1 ? { field: pairRoleConflicts[0]!.field } : {}),
           relatedIds: pairRoleConflicts.map((partner) => partner.individualId).sort(),
         });
       }
 
       if (parentageRoleConflicts.length > 0) {
+        const sourceChildren = [
+          ...new Set(parentageRoleConflicts.map(({ individualId }) => firstChildByParentId.get(individualId)!.id)),
+        ];
         issues.push({
           severity: family.hasParentage ? 'warning' : 'error',
           code: 'PAIR_ROLE_CONFLICT',
           message: family.hasParentage
             ? `Pair "${pair.id}" reverses the authoritative parent roles for this family.`
-            : `Pair "${pair.id}" conflicts with authoritative parent roles declared in another family.`,
+            : `Pair "${pair.id}" conflicts with the parent roles recorded for ${sourceChildren.map((id) => JSON.stringify(id)).join(' and ')}.`,
           pairId: pair.id,
+          ...(parentageRoleConflicts.length === 1 ? { field: parentageRoleConflicts[0]!.field } : {}),
           relatedIds: parentageRoleConflicts.map((partner) => partner.individualId).sort(),
         });
       }
 
       declaredPartners.forEach((partner) => {
-        if (!pairRoleByIndividualId.has(partner.individualId)) {
-          pairRoleByIndividualId.set(partner.individualId, partner.role);
+        if (!firstPairByPartnerId.has(partner.individualId)) {
+          firstPairByPartnerId.set(partner.individualId, pair);
         }
       });
 
       if (pairRoleConflicts.length === 0 && parentageRoleConflicts.length === 0 && !hasFamilyRoleConflict) {
         declaredPartners.forEach((partner) => {
-          if (partner.role === 'male') {
-            family.maleId = partner.individualId;
-          } else {
-            family.femaleId = partner.individualId;
-          }
+          family[partner.field] = partner.individualId;
         });
       }
 
@@ -343,26 +347,18 @@ export class Kinship<
       familiesById.set(familyId, family);
     });
 
-    if (issues.some((issue) => issue.severity === 'error')) {
-      const sortedIssues = issues
-        .map((issue) => ({ issue, sortKey: JSON.stringify(issue) }))
-        .sort((left, right) => (left.sortKey < right.sortKey ? -1 : left.sortKey > right.sortKey ? 1 : 0))
-        .map(({ issue }) => issue);
-      return { ok: false, issues: sortedIssues };
-    }
-
     const lineageOrder = this.orderLineageDepths([...individualIds].sort(), parentsByChildId, childrenByParentId);
-
-    if (lineageOrder.cycles.length > 0) {
-      lineageOrder.cycles.forEach((cycle) => {
-        issues.push({
-          severity: 'error',
-          code: 'PARENTAGE_CYCLE',
-          message: `Parentage cycle detected: ${cycle.path.join(' -> ')}.`,
-          path: cycle.path,
-          relatedIds: cycle.individualIds,
-        });
+    lineageOrder.cycles.forEach((cycle) => {
+      issues.push({
+        severity: 'error',
+        code: 'PARENTAGE_CYCLE',
+        message: `Parentage cycle detected: ${cycle.path.join(' -> ')}.`,
+        path: cycle.path,
+        relatedIds: cycle.individualIds,
       });
+    });
+
+    if (issues.some((issue) => issue.severity === 'error')) {
       const sortedIssues = issues
         .map((issue) => ({ issue, sortKey: JSON.stringify(issue) }))
         .sort((left, right) => (left.sortKey < right.sortKey ? -1 : left.sortKey > right.sortKey ? 1 : 0))
@@ -482,7 +478,7 @@ export class Kinship<
 
   private validateInput(): ValidatedInput {
     const issues: KinshipIssue[] = [];
-    const rawInput: unknown = this.input;
+    const rawInput: unknown = this.#input;
     const normalizedInput = Array.isArray(rawInput) ? { parrots: rawInput, pairs: undefined } : rawInput;
 
     if (typeof normalizedInput !== 'object' || normalizedInput === null || !('parrots' in normalizedInput)) {
@@ -499,12 +495,12 @@ export class Kinship<
       };
     }
 
-    const inputRecord = normalizedInput as {
+    const { parrots: rawParrots, pairs: rawPairs } = normalizedInput as {
       readonly parrots?: unknown;
       readonly pairs?: unknown;
     };
 
-    if (!Array.isArray(inputRecord.parrots)) {
+    if (!Array.isArray(rawParrots)) {
       issues.push({
         severity: 'error',
         code: 'INVALID_INPUT',
@@ -513,7 +509,7 @@ export class Kinship<
       });
     }
 
-    if (inputRecord.pairs !== undefined && inputRecord.pairs !== null && !Array.isArray(inputRecord.pairs)) {
+    if (rawPairs !== undefined && rawPairs !== null && !Array.isArray(rawPairs)) {
       issues.push({
         severity: 'error',
         code: 'INVALID_INPUT',
@@ -523,7 +519,7 @@ export class Kinship<
     }
 
     const parrotIds = new Set<string>();
-    const parrotInput: readonly unknown[] = Array.isArray(inputRecord.parrots) ? inputRecord.parrots : [];
+    const parrotInput: readonly unknown[] = Array.isArray(rawParrots) ? rawParrots : [];
     let firstMissingParrotIndex = 0;
 
     while (firstMissingParrotIndex < parrotInput.length && Object.hasOwn(parrotInput, firstMissingParrotIndex)) {
@@ -557,7 +553,8 @@ export class Kinship<
           }
 
           const record = value as Record<string, unknown>;
-          if (typeof record.id !== 'string' || record.id.length === 0 || record.id !== record.id.trim()) {
+          const id = record.id;
+          if (typeof id !== 'string' || id.length === 0 || id !== id.trim()) {
             issues.push({
               severity: 'error',
               code: 'INVALID_INDIVIDUAL_ID',
@@ -567,7 +564,6 @@ export class Kinship<
             });
             return records;
           }
-          const id = record.id;
 
           const isDuplicate = parrotIds.has(id);
           if (isDuplicate) {
@@ -635,13 +631,8 @@ export class Kinship<
             });
           }
 
-          const hasValidGender =
-            record.gender === undefined ||
-            record.gender === 'male' ||
-            record.gender === 'female' ||
-            record.gender === 'unknown';
-
-          if (!hasValidGender) {
+          const gender = record.gender;
+          if (gender !== undefined && gender !== 'male' && gender !== 'female' && gender !== 'unknown') {
             issues.push({
               severity: 'error',
               code: 'INVALID_GENDER',
@@ -650,17 +641,12 @@ export class Kinship<
               field: 'gender',
               individualId: id,
             });
-          }
-
-          if (!isDuplicate) {
+          } else if (!isDuplicate) {
             records.push({
               id,
               ...(parents.fatherId ? { fatherId: parents.fatherId } : {}),
               ...(parents.motherId ? { motherId: parents.motherId } : {}),
-              gender:
-                record.gender === 'male' || record.gender === 'female' || record.gender === 'unknown'
-                  ? record.gender
-                  : 'unknown',
+              gender: gender ?? 'unknown',
             });
           }
           return records;
@@ -670,7 +656,7 @@ export class Kinship<
     ) as NormalizedParrot[];
 
     const pairIds = new Set<string>();
-    const pairInput: readonly unknown[] = Array.isArray(inputRecord.pairs) ? inputRecord.pairs : [];
+    const pairInput: readonly unknown[] = Array.isArray(rawPairs) ? rawPairs : [];
     let firstMissingPairIndex = 0;
 
     while (firstMissingPairIndex < pairInput.length && Object.hasOwn(pairInput, firstMissingPairIndex)) {
@@ -701,7 +687,8 @@ export class Kinship<
         }
 
         const record = value as Record<string, unknown>;
-        if (typeof record.id !== 'string' || record.id.length === 0 || record.id !== record.id.trim()) {
+        const id = record.id;
+        if (typeof id !== 'string' || id.length === 0 || id !== id.trim()) {
           issues.push({
             severity: 'error',
             code: 'INVALID_PAIR_ID',
@@ -711,7 +698,6 @@ export class Kinship<
           });
           return records;
         }
-        const id = record.id;
 
         const isDuplicate = pairIds.has(id);
         if (isDuplicate) {
