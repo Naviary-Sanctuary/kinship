@@ -70,7 +70,7 @@ jobs:
           mkdir -p /tmp/kinship-release-package
           npm pack --pack-destination /tmp/kinship-release-package
           cd /tmp/kinship-release-package
-          sha256sum *.tgz | cut -d ' ' -f1 | grep -Fx "$QUALIFIED_SHA256"
+          sha256sum ./*.tgz | cut -d ' ' -f1 | grep -Fx "$QUALIFIED_SHA256"
 
       - name: Install release artifact
         run: npm install --ignore-scripts --prefix /tmp/kinship-release-consumer /tmp/kinship-release-package/*.tgz

@@ -54,12 +54,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/qualification"
           npm pack --pack-destination "$RUNNER_TEMP/qualification"
           cd "$RUNNER_TEMP/qualification"
-          sha256sum *.tgz > package.sha256
+          sha256sum ./*.tgz > package.sha256
           echo "sha256=$(cut -d ' ' -f1 package.sha256)" >> "$GITHUB_OUTPUT"
           tar -xzf ./*.tgz
       - name: Test deadlines, pool recovery, load and snapshot consistency
         env:
-          KINSHIP_MYSQL_URL: mysql://kinship_bench:synthetic-ci-only@127.0.0.1:${{ job.services.mysql.ports[3306] }}/kinship_qualification
+          KINSHIP_MYSQL_URL: mysql://kinship_bench:synthetic-ci-only@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/kinship_qualification
           KINSHIP_PACKAGE_ENTRY: ${{ runner.temp }}/qualification/package/dist/index.js
           DURATION_SECONDS: ${{ inputs.full && '7200' || '60' }}
         run: |
