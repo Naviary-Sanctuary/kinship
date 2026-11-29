@@ -301,7 +301,9 @@ describe('Kinship.focus', () => {
         { id: 'focus', depth: 1, signal: active.signal },
       ),
     ).rejects.toThrow('stop reading');
-    expect(signals).toEqual([active.signal]);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[0]?.reason).toBe(reason);
   });
 
   test('rejects conflicting versions of the same individual instead of merging different reads', async () => {

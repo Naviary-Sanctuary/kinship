@@ -38,7 +38,13 @@ export type KinshipAbortSignal = typeof globalThis extends {
   AbortSignal: { prototype: infer Signal extends { throwIfAborted(): void } };
 }
   ? Signal
-  : { readonly aborted: boolean; throwIfAborted(): void };
+  : {
+      readonly aborted: boolean;
+      readonly reason?: unknown;
+      throwIfAborted(): void;
+      addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void;
+      removeEventListener(type: 'abort', listener: () => void): void;
+    };
 
 /** Both reads observe the same pedigree snapshot and return distinct records. */
 export interface KinshipFocusSource {
@@ -60,6 +66,10 @@ export interface KinshipFocusOptions {
   readonly depth: number;
   /** Includes unresolved individuals and co-parents. Default 2,000; maximum 10,000. */
   readonly maxIndividuals?: number;
+  /** End-to-end focus deadline in milliseconds. Default 5,000; range 1–60,000. */
+  readonly timeoutMs?: number;
+  /** Maximum bytes of compact UTF-8 JSON for the complete result. Default 1 MiB; range 1 KiB–8 MiB. */
+  readonly maxResultBytes?: number;
   readonly signal?: KinshipAbortSignal;
 }
 
@@ -88,6 +98,7 @@ export type KinshipIssueCode =
   | 'INVALID_FOCUS_SOURCE'
   | 'FOCUS_NOT_FOUND'
   | 'FOCUS_LIMIT_EXCEEDED'
+  | 'FOCUS_RESULT_TOO_LARGE'
   | 'INVALID_PARROT'
   | 'INVALID_INDIVIDUAL_ID'
   | 'INVALID_GENDER'

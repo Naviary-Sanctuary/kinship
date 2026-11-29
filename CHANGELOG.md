@@ -3,6 +3,12 @@
 All notable changes are documented here. This project follows Semantic
 Versioning.
 
+## [1.0.0-rc.2] - Qualification build
+
+- Limit focused results to 1 MiB of compact UTF-8 JSON by default and focused topology IDs to 256 UTF-8 bytes.
+- End focused calls on the request deadline or caller abort even when a source ignores its signal.
+- Qualify the packed artifact against MySQL 8.4.7 under sustained mixed load and concurrent writes, with separate database timeout and connection-loss drills.
+
 ## [1.0.0-rc.1] - Release candidate
 
 - Added bounded, generation-by-generation pedigree reads through

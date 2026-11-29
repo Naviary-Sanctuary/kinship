@@ -1,3 +1,4 @@
+import { FocusDeadline } from './focus-deadline.js';
 import type {
   BuildFocusedKinshipResult,
   BuildKinshipResult,
@@ -74,10 +75,11 @@ export class Kinship<
 
   /** Read one bounded biological lineage from a caller-owned, indexed data source. */
   static async focus(source: KinshipFocusSource, options: KinshipFocusOptions): Promise<BuildFocusedKinshipResult> {
-    const { id, depth, maxIndividuals = 2_000, signal } = options ?? {};
+    const { id, depth, maxIndividuals = 2_000, maxResultBytes = 1_048_576, timeoutMs = 5_000, signal } = options ?? {};
     if (
       typeof id !== 'string' ||
       !id ||
+      !Kinship.isFocusedIdSizeValid(id) ||
       id !== id.trim() ||
       !Number.isInteger(depth) ||
       depth < 0 ||
@@ -85,7 +87,16 @@ export class Kinship<
       !Number.isInteger(maxIndividuals) ||
       maxIndividuals < 1 ||
       maxIndividuals > 10_000 ||
-      (signal !== undefined && typeof signal?.throwIfAborted !== 'function')
+      !Number.isInteger(maxResultBytes) ||
+      maxResultBytes < 1_024 ||
+      maxResultBytes > 8_388_608 ||
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > 60_000 ||
+      (signal !== undefined &&
+        (typeof signal?.throwIfAborted !== 'function' ||
+          typeof signal.addEventListener !== 'function' ||
+          typeof signal.removeEventListener !== 'function'))
     ) {
       return {
         ok: false,
@@ -94,7 +105,7 @@ export class Kinship<
             severity: 'error',
             code: 'INVALID_INPUT',
             message:
-              'Focus requires a non-empty, trimmed id, an integer depth of 0–32, an individual limit of 1–10,000, and an optional AbortSignal.',
+              'Focus requires a valid trimmed id, integer depth (0–32), individual limit (1–10,000), byte limit (1,024–8,388,608), timeoutMs (1–60,000), and an optional AbortSignal.',
           },
         ],
       };
@@ -113,6 +124,26 @@ export class Kinship<
       };
     }
 
+    const deadline = new FocusDeadline(timeoutMs, signal);
+    try {
+      const result = await Kinship.collectFocus(source, id, depth, maxIndividuals, maxResultBytes, deadline);
+      deadline.check();
+      const limited = Kinship.limitFocusResult(result, maxResultBytes);
+      deadline.check();
+      return limited;
+    } finally {
+      deadline.dispose();
+    }
+  }
+
+  private static async collectFocus(
+    source: KinshipFocusSource,
+    id: string,
+    depth: number,
+    maxIndividuals: number,
+    maxResultBytes: number,
+    deadline: FocusDeadline,
+  ): Promise<BuildFocusedKinshipResult> {
     const overBudget = {
       ok: false,
       issues: [
@@ -158,8 +189,9 @@ export class Kinship<
             limit++;
           }
         });
-        const children = await source.getChildren([...descendantParents].sort(), limit, signal);
-        signal?.throwIfAborted();
+        const children = await deadline.read((signal) =>
+          source.getChildren([...descendantParents].sort(), limit, signal),
+        );
         if (!Array.isArray(children) || children.length > limit) {
           return {
             ok: false,
@@ -173,7 +205,7 @@ export class Kinship<
           };
         }
         if (children.length === limit) return overBudget;
-        const batch = new Kinship(children).validateInput();
+        const batch = new Kinship(children).validateInput(true);
         if (batch.issues.length) {
           invalidBatchIssues = batch.issues;
           break;
@@ -223,8 +255,7 @@ export class Kinship<
         [...toRead].filter((individualId) => !records.has(individualId) && !missing.has(individualId)),
       );
       if (pending.size > 0) {
-        const matches = await source.getByIds([...pending].sort(), signal);
-        signal?.throwIfAborted();
+        const matches = await deadline.read((signal) => source.getByIds([...pending].sort(), signal));
         if (!Array.isArray(matches) || matches.length > pending.size) {
           return {
             ok: false,
@@ -237,7 +268,7 @@ export class Kinship<
             ],
           };
         }
-        const batch = new Kinship(matches).validateInput();
+        const batch = new Kinship(matches).validateInput(true);
         if (batch.issues.length) {
           invalidBatchIssues = batch.issues;
           break;
@@ -315,7 +346,7 @@ export class Kinship<
     }
     const boundaryParents: KinshipBoundaryParent[] = [];
     const ordered = [...records.values()].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
-    const projected = ordered.map((record) => {
+    const projected = ordered.map<NormalizedParrot>((record) => {
       if (expandedFamilies.has(record.id)) return record;
       (['fatherId', 'motherId'] as const).forEach((field) => {
         const parentId = record[field];
@@ -333,14 +364,41 @@ export class Kinship<
         ...(record.fatherId && represented.has(record.fatherId) && { fatherId: record.fatherId }),
         ...(record.motherId && represented.has(record.motherId) && { motherId: record.motherId }),
       }));
-      const checked = new Kinship(observed).build();
-      if (!checked.ok) return checked;
+      const failure = new Kinship(observed).project(true);
+      if (failure) return failure;
     }
-    const result = new Kinship(projected).build();
+
+    const topology = new Kinship(projected);
+    let requiredBytes = 0;
+    const oversized = projected.some((bird) => {
+      const own = Kinship.focusResultBytes(bird.id, maxResultBytes);
+      // An individual ID occurs in its raw field, its node ID and the component's member list.
+      requiredBytes += 3 * own;
+      const father = bird.fatherId ? Kinship.focusResultBytes(bird.fatherId, maxResultBytes) : 0;
+      const mother = bird.motherId ? Kinship.focusResultBytes(bird.motherId, maxResultBytes) : 0;
+      if (father || mother) {
+        const family = father && mother ? father + mother : own + father + mother;
+        // A child edge carries both endpoint IDs in its edge ID and its endpoint fields.
+        requiredBytes += 2 * (own + family);
+        // Each single-parent child has its own junction, component entry and partner edge.
+        if (!father || !mother) requiredBytes += 4 * family + 2 * (father + mother);
+      }
+      return requiredBytes > maxResultBytes;
+    });
+    // This lower bound omits structural overhead. It can prove overflow but never acceptance.
+    // Preserve a compact domain error even when a successful graph could not fit.
+    if (oversized) return topology.project(true) ?? Kinship.focusResultTooLarge(maxResultBytes);
+    const result = topology.build();
     return result.ok ? { ...result, scope: { id, depth, boundaryParents } } : result;
   }
 
   build(): BuildKinshipResult {
+    return this.project(false);
+  }
+
+  private project(validationOnly: true): Extract<BuildKinshipResult, { ok: false }> | null;
+  private project(validationOnly: false): BuildKinshipResult;
+  private project(validationOnly: boolean): BuildKinshipResult | null {
     const validated = this.validateInput();
     const issues = [...validated.issues];
 
@@ -458,31 +516,37 @@ export class Kinship<
     validated.parrots.forEach((parrot) => {
       if (!parrot.fatherId && !parrot.motherId) return;
 
-      const knownParentIds = [parrot.fatherId, parrot.motherId]
-        .filter((individualId): individualId is string => individualId !== undefined)
-        .sort();
+      // Focus validation operates on biological records only. It can skip all junction
+      // and edge allocation while still checking parent roles and cycles.
+      let family: MutableFamily | undefined;
+      if (!validationOnly) {
+        const knownParentIds = [parrot.fatherId, parrot.motherId]
+          .filter((individualId): individualId is string => individualId !== undefined)
+          .sort();
 
-      const familyId =
-        knownParentIds.length === 2
-          ? `family:${JSON.stringify(['partners', ...knownParentIds])}`
-          : `family:${JSON.stringify([
-              'single-parent',
-              parrot.fatherId ? 'father' : 'mother',
-              knownParentIds[0],
-              parrot.id,
-            ])}`;
+        const familyId =
+          knownParentIds.length === 2
+            ? `family:${JSON.stringify(['partners', ...knownParentIds])}`
+            : `family:${JSON.stringify([
+                'single-parent',
+                parrot.fatherId ? 'father' : 'mother',
+                knownParentIds[0],
+                parrot.id,
+              ])}`;
 
-      const family =
-        familiesById.get(familyId) ??
-        ({
-          id: familyId,
-          childIds: [],
-          pairIds: [],
-          missingParentRoles: [],
-          hasParentage: false,
-          hasPair: false,
-        } satisfies MutableFamily);
+        family =
+          familiesById.get(familyId) ??
+          ({
+            id: familyId,
+            childIds: [],
+            pairIds: [],
+            missingParentRoles: [],
+            hasParentage: false,
+            hasPair: false,
+          } satisfies MutableFamily);
 
+        familiesById.set(familyId, family);
+      }
       const expectedPartners = [
         parrot.fatherId ? ({ field: 'fatherId', individualId: parrot.fatherId } as const) : undefined,
         parrot.motherId ? ({ field: 'motherId', individualId: parrot.motherId } as const) : undefined,
@@ -512,6 +576,7 @@ export class Kinship<
         const firstChild = firstChildByParentId.get(partner.individualId);
         if (firstChild && firstChild[partner.field] !== partner.individualId) return;
         if (!firstChild) firstChildByParentId.set(partner.individualId, parrot);
+        if (!family) return;
         if (partner.field === 'fatherId') {
           family.maleId = partner.individualId;
         } else {
@@ -519,12 +584,12 @@ export class Kinship<
         }
       });
 
+      if (!family) return;
       if (!parrot.fatherId) family.missingParentRoles.push('father');
       if (!parrot.motherId) family.missingParentRoles.push('mother');
 
       family.childIds.push(parrot.id);
       family.hasParentage = true;
-      familiesById.set(familyId, family);
     });
 
     const firstPairByPartnerId = new Map<string, NormalizedPair>();
@@ -628,6 +693,7 @@ export class Kinship<
       return { ok: false, issues: sortedIssues };
     }
 
+    if (validationOnly) return null;
     const individualNodeIdByIndividualId = new Map<string, GraphNodeId>();
     const nodes: KinshipGraphNode[] = orderedIndividualIds.map<KinshipIndividualNode>((individualId) => {
       const parrot = parrotsById.get(individualId);
@@ -700,7 +766,85 @@ export class Kinship<
     };
   }
 
-  private validateInput(): ValidatedInput {
+  private static isFocusedIdSizeValid(id: string): boolean {
+    // Even a lone UTF-16 surrogate encodes to at most three UTF-8 bytes per code unit.
+    if (id.length <= 85) return true;
+    let bytes = id.length;
+    for (let index = 0; index < id.length && bytes <= 256; index++) {
+      const point = id.codePointAt(index)!;
+      if (point > 0xffff) {
+        bytes += 2;
+        index++;
+      } else if (point >= 0x800) bytes += 2;
+      else if (point >= 0x80) bytes++;
+    }
+    return bytes <= 256;
+  }
+
+  private static limitFocusResult(result: BuildFocusedKinshipResult, maxBytes: number): BuildFocusedKinshipResult {
+    return Kinship.focusResultBytes(result, maxBytes) <= maxBytes ? result : Kinship.focusResultTooLarge(maxBytes);
+  }
+
+  private static focusResultTooLarge(maxBytes: number): Extract<BuildFocusedKinshipResult, { ok: false }> {
+    return {
+      ok: false,
+      issues: [
+        {
+          severity: 'error',
+          code: 'FOCUS_RESULT_TOO_LARGE',
+          message: `The focused result exceeds ${maxBytes} UTF-8 JSON bytes. Reduce the depth or increase maxResultBytes.`,
+        },
+      ],
+    };
+  }
+
+  /** Measure only as far as the budget, without making a second copy of a large encoded graph. */
+  private static focusResultBytes(value: unknown, remaining: number): number {
+    if (typeof value === 'string') {
+      let bytes = 2 + value.length;
+      for (let index = 0; index < value.length && bytes <= remaining; index++) {
+        const point = value.codePointAt(index)!;
+        if (point === 0x22 || point === 0x5c) bytes++; // quote and backslash
+        else if (point < 0x20) {
+          // JSON uses two bytes for \b, \t, \n, \f and \r, six for the other control characters.
+          bytes += point >= 8 && point <= 13 && point !== 11 ? 1 : 5;
+        } else if (point > 0xffff) {
+          bytes += 2;
+          index++;
+        } else if (point >= 0xd800 && point <= 0xdfff) bytes += 5; // JSON escapes unpaired surrogates.
+        else if (point >= 0x800) bytes += 2;
+        else if (point >= 0x80) bytes++;
+      }
+      return bytes;
+    }
+    if (Array.isArray(value)) {
+      let bytes = 2 + Math.max(0, value.length - 1);
+      for (let index = 0; index < value.length && bytes <= remaining; index++) {
+        bytes += Kinship.focusResultBytes(value[index], remaining - bytes);
+      }
+      return bytes;
+    }
+    if (value !== null && typeof value === 'object') {
+      let bytes = 2;
+      let separator = 0;
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+        const field = (value as Record<string, unknown>)[key];
+        if (field === undefined) continue;
+        // All result property names are fixed ASCII schema fields. Source IDs occur only in values.
+        bytes += key.length + 3 + separator;
+        if (bytes > remaining) break;
+        bytes += Kinship.focusResultBytes(field, remaining - bytes);
+        if (bytes > remaining) break;
+        separator = 1;
+      }
+      return bytes;
+    }
+    // The remaining wire fields are finite integers, booleans or null.
+    return JSON.stringify(value ?? null).length;
+  }
+
+  private validateInput(focused = false): ValidatedInput {
     const issues: KinshipIssue[] = [];
     const rawInput: unknown = this.#input;
     const normalizedInput = Array.isArray(rawInput) ? { parrots: rawInput, pairs: undefined } : rawInput;
@@ -778,7 +922,12 @@ export class Kinship<
 
           const record = value as Record<string, unknown>;
           const id = record.id;
-          if (typeof id !== 'string' || id.length === 0 || id !== id.trim()) {
+          if (
+            typeof id !== 'string' ||
+            id.length === 0 ||
+            (focused && !Kinship.isFocusedIdSizeValid(id)) ||
+            id !== id.trim()
+          ) {
             issues.push({
               severity: 'error',
               code: 'INVALID_INDIVIDUAL_ID',
@@ -816,7 +965,12 @@ export class Kinship<
               return normalizedParents;
             }
 
-            if (typeof parent.value !== 'string' || parent.value.length === 0 || parent.value !== parent.value.trim()) {
+            if (
+              typeof parent.value !== 'string' ||
+              parent.value.length === 0 ||
+              (focused && !Kinship.isFocusedIdSizeValid(parent.value)) ||
+              parent.value !== parent.value.trim()
+            ) {
               issues.push({
                 severity: 'error',
                 code: 'INVALID_PARENT_ID',

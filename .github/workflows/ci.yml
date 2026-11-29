@@ -6,15 +6,26 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+    inputs:
+      full_mysql_qualification:
+        description: Run the two-hour MySQL qualification on the packed artifact
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  database:
+    uses: ./.github/workflows/mysql-qualification.yml
+    with:
+      full: ${{ github.event_name == 'workflow_dispatch' && inputs.full_mysql_qualification }}
+
   workflow:
     name: GitHub Actions
     runs-on: ubuntu-latest

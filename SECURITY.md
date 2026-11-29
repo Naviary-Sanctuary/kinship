@@ -30,7 +30,8 @@ Deployers remain responsible for:
 - limiting request/body size, record counts, and identifier length before
   calling the engine;
 - enforcing caller visibility and consistent reads in both focus source methods;
-- honoring the child-row limit in the storage query and propagating cancellation;
+- honoring the child-row limit in the storage query, cancelling driver work when
+  the source signal fires, and configuring independent driver/socket timeouts;
 - moving very large builds off a latency-sensitive server event loop;
 - treating identifiers and issue messages as potentially sensitive data; and
 - validating species, dates, identity provenance, and parentage evidence before

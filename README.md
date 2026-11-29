@@ -42,10 +42,10 @@ bun add @naviary-sanctuary/kinship@^0.2.1
 npm install @naviary-sanctuary/kinship@^0.2.1
 ```
 
-This branch contains the **1.0.0-rc.1** release candidate. To try the new
+This branch contains the **1.0.0-rc.2** release candidate. To try the new
 `Kinship.focus()` API, run `bun install --frozen-lockfile` and `npm pack` in
 this checkout, then install the resulting
-`naviary-sanctuary-kinship-1.0.0-rc.1.tgz` in the consuming project.
+`naviary-sanctuary-kinship-1.0.0-rc.2.tgz` in the consuming project.
 
 Run the package on Node.js 20 or newer or Bun 1.2 or newer. The published
 package is ESM-only; use `import` rather than `require()`.
@@ -121,12 +121,23 @@ so the result makes no claim about additional children beyond the last generatio
 **Limits and failures.** Supply a depth from 0 through 32. The default budget is
 2,000 represented individuals, including unresolved individuals and supporting
 co-parents. Set `maxIndividuals` from 1 through 10,000 for your workload.
-A missing focus returns `FOCUS_NOT_FOUND`. Crossing the budget returns
+Focused IDs and parent references must fit in 256 UTF-8 bytes. A missing
+focus returns `FOCUS_NOT_FOUND`. Crossing the individual budget returns
 `FOCUS_LIMIT_EXCEEDED` with no partial graph. A source that contradicts an
 earlier read or violates the requested scope can return `INVALID_FOCUS_SOURCE`.
-Handle domain validation issues through `result.ok`. Source exceptions and
-cancellation reject the promise; forward the optional `AbortSignal` to the
-database driver or transport to cancel in-flight work.
+The default `maxResultBytes` is 1,048,576 uncompressed UTF-8 bytes of compact
+JSON, including graph, scope and diagnostics. Set it between 1,024 and
+8,388,608 bytes. An oversized result yields `FOCUS_RESULT_TOO_LARGE` without
+a partial graph. Narrow the depth or explicitly choose a larger budget.
+
+`timeoutMs` limits the whole call, including reads, projection and result
+size checks. The default is 5,000 ms; valid values are 1 through 60,000.
+A deadline rejects with a `TimeoutError`. Caller cancellation retains the
+caller's abort reason. The engine stops awaiting an unresponsive source and
+passes the source a signal that covers both deadline and caller cancellation.
+Forward it to the driver to release database resources. Synchronous JavaScript
+can finish its current turn before the error is delivered. Handle domain
+validation via `result.ok` and rejected promises for these operational errors.
 
 ## Using backend entities
 
@@ -404,6 +415,38 @@ size and indexed read counts across seven workloads, including 32 concurrent req
 run test:sqlite` on Node.js 24 for the SQLite integration test. It checks the
 query plan and compares results and rows returned before and after adding
 100,000 unrelated birds. These tests run in the Node.js 24 CI job.
+
+## MySQL qualification
+
+The GitHub Actions CI workflow accepts `full_mysql_qualification=true` for the
+two-hour qualification. It installs the benchmark-only client in
+`benchmarks/mysql` and exercises the built npm tarball against MySQL 8.4.7.
+Each read checks a consistent snapshot under concurrent writes; small, medium,
+wide and over-budget families share a registry with 100,000 unrelated birds.
+Arrivals are scheduled in groups of eight every 400 ms. The timer starts at
+the group's scheduled arrival and ends after commit and JSON serialization.
+
+A passing two-hour run must account for 144,000 requests, including expected
+byte-limit rejections. Dropped requests, unexpected errors and inconsistent
+pedigrees fail the gate. The overall and per-minute p99 limit is 250 ms.
+The runner also checks latency by family size, index use, writer progress and
+retained memory. Separate fault tests interrupt a live database read and verify
+that a subsequent request succeeds on a one-connection pool. The report names
+the tested package hash; the release workflow checks that hash before publishing.
+
+To repeat the test, use a disposable `kinship_qualification` schema with an
+account that can create and drop its own test tables. Set `KINSHIP_MYSQL_URL`
+to the local connection URL and `KINSHIP_PACKAGE_ENTRY` to the unpacked
+tarball's absolute `dist/index.js` path, then run:
+
+```sh
+npm ci --prefix benchmarks/mysql --ignore-scripts
+node benchmarks/mysql/faults.mjs
+node --expose-gc benchmarks/mysql/qualification.mjs --seconds=7200 --rate=20 --readers=8
+```
+
+Use `--seconds=60` for a smoke test. Only the full qualification exercises
+sustained latency and post-warmup memory across the two hours.
 
 ## Contributing
 
