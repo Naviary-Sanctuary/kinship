@@ -2,14 +2,8 @@
 
 ## Supported versions
 
-Security fixes are applied to the latest `0.x` release line. Older minor lines
-are unsupported once a replacement is published because pre-1.0 releases can
-contain intentional breaking contract changes.
-
-| Version           | Supported |
-| ----------------- | --------- |
-| Latest `0.x`      | Yes       |
-| Older minor lines | No        |
+Security fixes target the stable version available under the npm `latest` tag.
+Reports against the 1.0 release candidate are also welcome.
 
 ## Reporting a vulnerability
 
@@ -24,16 +18,20 @@ laboratory data.
 
 ## Security boundary
 
-`kinship` is a synchronous, in-memory topology projection. It performs no
-network, filesystem, database, telemetry, or dynamic-code operations and has no
-runtime dependencies. It allowlists structural fields instead of copying input
-entities into its output.
+`build()` operates synchronously in memory. `Kinship.focus()` performs bounded
+reads through caller-supplied methods. The package contains no transport,
+database driver or telemetry and has no runtime dependencies. Only topology
+fields enter the returned graph. Focus boundary metadata includes the IDs of
+known parent references just outside the traversal.
 
 Deployers remain responsible for:
 
 - accepting plain records from a validated trust boundary;
 - limiting request/body size, record counts, and identifier length before
   calling the engine;
+- enforcing caller visibility and consistent reads in both focus source methods;
+- honoring the child-row limit in the storage query, cancelling driver work when
+  the source signal fires, and configuring independent driver/socket timeouts;
 - moving very large builds off a latency-sensitive server event loop;
 - treating identifiers and issue messages as potentially sensitive data; and
 - validating species, dates, identity provenance, and parentage evidence before

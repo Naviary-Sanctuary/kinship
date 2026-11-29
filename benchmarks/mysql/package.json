@@ -1,0 +1,8 @@
+{
+  "name": "kinship-mysql-qualification",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "mysql2": "3.24.6"
+  }
+}

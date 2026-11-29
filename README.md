@@ -32,7 +32,7 @@ renderer responsibilities.
 
 ## Install
 
-The examples use the `0.2.x` API. Install it with either package manager.
+The published stable version is `0.2.1`. Install it with either package manager for bulk graph construction.
 
 ```sh
 bun add @naviary-sanctuary/kinship@^0.2.1
@@ -41,6 +41,11 @@ bun add @naviary-sanctuary/kinship@^0.2.1
 ```sh
 npm install @naviary-sanctuary/kinship@^0.2.1
 ```
+
+This branch contains the **1.0.0-rc.2** release candidate. To try the new
+`Kinship.focus()` API, run `bun install --frozen-lockfile` and `npm pack` in
+this checkout, then install the resulting
+`naviary-sanctuary-kinship-1.0.0-rc.2.tgz` in the consuming project.
 
 Run the package on Node.js 20 or newer or Bun 1.2 or newer. The published
 package is ESM-only; use `import` rather than `require()`.
@@ -64,6 +69,75 @@ The graph contains three birds and one family junction. If you omit Luna's
 record but keep Pip's `motherId`, the graph still includes Luna and reports an
 `UNRESOLVED_INDIVIDUAL` warning. If you set Pip's `fatherId` to `'pip'`,
 `ok` becomes `false` and the `SELF_PARENT` issue identifies the field to correct.
+
+## Open one individual's pedigree (1.0 candidate)
+
+Use `Kinship.focus(source, { id, depth })` to request one individual's direct
+ancestors and descendants. Kinship reads one generation at a time through your
+source. A depth of zero reads only the selected ID. Neither a whole-registry
+list nor a prebuilt graph is required.
+
+```js
+import { Kinship } from '@naviary-sanctuary/kinship';
+
+// A tiny indexed fixture. In an application these lookups run in your data store.
+const birds = new Map([
+  ['rio', { id: 'rio', fatherId: 'sol' }],
+  ['sol', { id: 'sol', fatherId: 'luz' }],
+]);
+const children = new Map([['sol', [birds.get('rio')]]]);
+const source = {
+  getByIds: (ids) => ids.flatMap((id) => birds.get(id) ?? []),
+  getChildren: (ids, limit) => [...new Set(ids.flatMap((id) => children.get(id) ?? []))].slice(0, limit),
+};
+
+const result = await Kinship.focus(source, { id: 'rio', depth: 1 });
+if (result.ok) {
+  // Rio and Sol are in the graph. The reference to Luz is beyond this depth.
+  console.log(result.scope.boundaryParents); // [{ individualId: 'sol', field: 'fatherId', parentId: 'luz' }]
+}
+```
+
+**Source contract.** Implement `getByIds(ids, signal?)` as an indexed ID lookup
+and `getChildren(parentIds, limit, signal?)` as a lookup on both biological
+parent columns. Return distinct matching children up to the supplied limit.
+Apply the limit **inside the storage query** before fetching or materializing
+rows. A smaller internal page size must not truncate the result. Both calls may
+return arrays or promises. Use the same consistent read snapshot and authorization
+scope for the whole operation. Only expose parent IDs the caller is authorized
+to see, including references at the boundary. A running parameterized SQLite
+example is in [the indexed storage integration test](./tests/sqlite-focus.mjs).
+
+**Result contract.** The graph contains direct relatives and any additional
+co-parent needed to keep a child's family junction intact. The search does not
+expand the co-parent's family or infer descendants from Pair history. Use
+`build()` when explicit Pair records, including childless partnerships, belong
+in the graph. A recorded parent link intentionally clipped from a family appears
+in `scope.boundaryParents`. An in-range lookup that returns no record produces
+an unresolved node and an `UNRESOLVED_INDIVIDUAL` warning. Generation depths
+and roots are relative to this graph. The depth limit also stops child queries,
+so the result makes no claim about additional children beyond the last generation.
+
+**Limits and failures.** Supply a depth from 0 through 32. The default budget is
+2,000 represented individuals, including unresolved individuals and supporting
+co-parents. Set `maxIndividuals` from 1 through 10,000 for your workload.
+Focused IDs and parent references must fit in 256 UTF-8 bytes. A missing
+focus returns `FOCUS_NOT_FOUND`. Crossing the individual budget returns
+`FOCUS_LIMIT_EXCEEDED` with no partial graph. A source that contradicts an
+earlier read or violates the requested scope can return `INVALID_FOCUS_SOURCE`.
+The default `maxResultBytes` is 1,048,576 uncompressed UTF-8 bytes of compact
+JSON, including graph, scope and diagnostics. Set it between 1,024 and
+8,388,608 bytes. An oversized result yields `FOCUS_RESULT_TOO_LARGE` without
+a partial graph. Narrow the depth or explicitly choose a larger budget.
+
+`timeoutMs` limits the whole call, including reads, projection and result
+size checks. The default is 5,000 ms; valid values are 1 through 60,000.
+A deadline rejects with a `TimeoutError`. Caller cancellation retains the
+caller's abort reason. The engine stops awaiting an unresponsive source and
+passes the source a signal that covers both deadline and caller cancellation.
+Forward it to the driver to release database resources. Synchronous JavaScript
+can finish its current turn before the error is delivered. Handle domain
+validation via `result.ok` and rejected promises for these operational errors.
 
 ## Using backend entities
 
@@ -278,7 +352,7 @@ At an API or import boundary:
 - do not log complete issue arrays when identifiers are sensitive;
 - serialize the `build()` result or its graph. The engine stores source entities
   in a private field that ordinary JSON serialization and object spread omit;
-- scope or paginate data before sending very large graphs to a browser; and
+- use `Kinship.focus()` with an indexed source and a bounded budget for an individual view; and
 - pass plain records or normal domain entities. Proxies and throwing getters
   are outside the supported input boundary.
 
@@ -315,13 +389,13 @@ Version `0.2.0` replaces the `0.1.x` functional `build`/query/Mermaid API. The
 renderer-specific Mermaid export was removed intentionally; migrate to
 `new Kinship(input).build()` and consume the returned nodes and edges.
 
-Package versions remain pre-1.0. Breaking TypeScript API changes use a minor
-version, while breaking graph wire-contract changes also increment
-`schemaVersion`.
+The 1.0 candidate retains the 0.2.1 bulk API and graph schema version 1.
+Beginning with the stable 1.0 release, incompatible public API changes require
+a new major version. Focus scope metadata lives alongside the graph.
 
 ## Security and support
 
-Security fixes target the latest `0.x` line. Report vulnerabilities privately
+Security fixes target the current stable release line. Report vulnerabilities privately
 as described in [`SECURITY.md`](./SECURITY.md). General bugs and feature
 requests use the GitHub issue forms. Changes are recorded in
 [`CHANGELOG.md`](./CHANGELOG.md).
@@ -335,6 +409,44 @@ bun run check
 
 The gate checks formatting, lint, strict types, Bun tests, an ESM build, and
 Node.js consumption. The package has no runtime dependencies.
+
+Run `bun run bench:production` for separate-process latency, peak RSS, output
+size and indexed read counts across seven workloads, including 32 concurrent requests. Run `bun run build && bun
+run test:sqlite` on Node.js 24 for the SQLite integration test. It checks the
+query plan and compares results and rows returned before and after adding
+100,000 unrelated birds. These tests run in the Node.js 24 CI job.
+
+## MySQL qualification
+
+The GitHub Actions CI workflow accepts `full_mysql_qualification=true` for the
+two-hour qualification. It installs the benchmark-only client in
+`benchmarks/mysql` and exercises the built npm tarball against MySQL 8.4.7.
+Each read checks a consistent snapshot under concurrent writes; small, medium,
+wide and over-budget families share a registry with 100,000 unrelated birds.
+Arrivals are scheduled in groups of eight every 400 ms. The timer starts at
+the group's scheduled arrival and ends after commit and JSON serialization.
+
+A passing two-hour run must account for 144,000 requests, including expected
+byte-limit rejections. Dropped requests, unexpected errors and inconsistent
+pedigrees fail the gate. The overall and per-minute p99 limit is 250 ms.
+The runner also checks latency by family size, index use, writer progress and
+retained memory. Separate fault tests interrupt a live database read and verify
+that a subsequent request succeeds on a one-connection pool. The report names
+the tested package hash; the release workflow checks that hash before publishing.
+
+To repeat the test, use a disposable `kinship_qualification` schema with an
+account that can create and drop its own test tables. Set `KINSHIP_MYSQL_URL`
+to the local connection URL and `KINSHIP_PACKAGE_ENTRY` to the unpacked
+tarball's absolute `dist/index.js` path, then run:
+
+```sh
+npm ci --prefix benchmarks/mysql --ignore-scripts
+node benchmarks/mysql/faults.mjs
+node --expose-gc benchmarks/mysql/qualification.mjs --seconds=7200 --rate=20 --readers=8
+```
+
+Use `--seconds=60` for a smoke test. Only the full qualification exercises
+sustained latency and post-warmup memory across the two hours.
 
 ## Contributing
 

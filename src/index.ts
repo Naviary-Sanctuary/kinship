@@ -1,6 +1,7 @@
 export { Kinship } from './kinship.js';
 
 export type {
+  BuildFocusedKinshipResult,
   BuildKinshipResult,
   ComponentId,
   FamilyOrigin,
@@ -8,9 +9,14 @@ export type {
   GraphNodeId,
   IndividualId,
   IndividualResolution,
+  KinshipAbortSignal,
+  KinshipBoundaryParent,
   KinshipChildEdge,
   KinshipComponent,
   KinshipFamilyNode,
+  KinshipFocusOptions,
+  KinshipFocusScope,
+  KinshipFocusSource,
   KinshipGraph,
   KinshipGraphEdge,
   KinshipGraphNode,

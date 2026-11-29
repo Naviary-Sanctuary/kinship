@@ -9,7 +9,8 @@
     "inlineSources": true,
     "outDir": "dist",
     "rootDir": "src",
-    "types": []
+    "types": [],
+    "lib": ["ES2023", "DOM"]
   },
   "include": ["src"],
   "exclude": ["node_modules", "dist", "tests"]

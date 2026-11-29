@@ -33,6 +33,59 @@ export interface KinshipInput<
   readonly pairs?: readonly TPair[] | null;
 }
 
+/** Use the host's native signal type when available, including in server-only TypeScript projects. */
+export type KinshipAbortSignal = typeof globalThis extends {
+  AbortSignal: { prototype: infer Signal extends { throwIfAborted(): void } };
+}
+  ? Signal
+  : {
+      readonly aborted: boolean;
+      readonly reason?: unknown;
+      throwIfAborted(): void;
+      addEventListener(type: 'abort', listener: () => void, options?: { once?: boolean }): void;
+      removeEventListener(type: 'abort', listener: () => void): void;
+    };
+
+/** Both reads observe the same pedigree snapshot and return distinct records. */
+export interface KinshipFocusSource {
+  getByIds(
+    ids: readonly IndividualId[],
+    signal?: KinshipAbortSignal,
+  ): readonly KinshipParrotInput[] | Promise<readonly KinshipParrotInput[]>;
+  /** Return all matching children up to limit, applying the limit at the data source. */
+  getChildren(
+    parentIds: readonly IndividualId[],
+    limit: number,
+    signal?: KinshipAbortSignal,
+  ): readonly KinshipParrotInput[] | Promise<readonly KinshipParrotInput[]>;
+}
+
+export interface KinshipFocusOptions {
+  readonly id: IndividualId;
+  /** Biological generations in each direction, from 0 to 32. */
+  readonly depth: number;
+  /** Includes unresolved individuals and co-parents. Default 2,000; maximum 10,000. */
+  readonly maxIndividuals?: number;
+  /** End-to-end focus deadline in milliseconds. Default 5,000; range 1–60,000. */
+  readonly timeoutMs?: number;
+  /** Maximum bytes of compact UTF-8 JSON for the complete result. Default 1 MiB; range 1 KiB–8 MiB. */
+  readonly maxResultBytes?: number;
+  readonly signal?: KinshipAbortSignal;
+}
+
+/** A recorded parent link intentionally omitted from the bounded graph. */
+export interface KinshipBoundaryParent {
+  readonly individualId: IndividualId;
+  readonly field: 'fatherId' | 'motherId';
+  readonly parentId: IndividualId;
+}
+
+export interface KinshipFocusScope {
+  readonly id: IndividualId;
+  readonly depth: number;
+  readonly boundaryParents: readonly KinshipBoundaryParent[];
+}
+
 export type ParentRole = 'father' | 'mother';
 export type PartnerRole = 'male' | 'female';
 export type FamilyOrigin = 'parentage' | 'pair' | 'both';
@@ -42,6 +95,10 @@ export type KinshipIssueSeverity = 'warning' | 'error';
 
 export type KinshipIssueCode =
   | 'INVALID_INPUT'
+  | 'INVALID_FOCUS_SOURCE'
+  | 'FOCUS_NOT_FOUND'
+  | 'FOCUS_LIMIT_EXCEEDED'
+  | 'FOCUS_RESULT_TOO_LARGE'
   | 'INVALID_PARROT'
   | 'INVALID_INDIVIDUAL_ID'
   | 'INVALID_GENDER'
@@ -151,3 +208,7 @@ export type BuildKinshipResult =
       readonly ok: false;
       readonly issues: readonly KinshipIssue[];
     };
+
+export type BuildFocusedKinshipResult =
+  | (Extract<BuildKinshipResult, { ok: true }> & { readonly scope: KinshipFocusScope })
+  | Extract<BuildKinshipResult, { ok: false }>;

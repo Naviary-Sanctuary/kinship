@@ -10,9 +10,17 @@ permissions:
   id-token: write
 
 jobs:
+  qualification:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mysql-qualification.yml
+    with:
+      full: true
+
   npm:
     name: Publish npm package
     runs-on: ubuntu-latest
+    needs: qualification
     steps:
       - name: Check out release
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -50,10 +58,19 @@ jobs:
       - name: Run release gate
         run: bun run check
 
+      - name: Check indexed storage and workload budgets
+        run: |
+          bun run test:sqlite
+          node benchmarks/production.mjs
+
       - name: Pack release artifact
+        env:
+          QUALIFIED_SHA256: ${{ needs.qualification.outputs.tarball_sha256 }}
         run: |
           mkdir -p /tmp/kinship-release-package
           npm pack --pack-destination /tmp/kinship-release-package
+          cd /tmp/kinship-release-package
+          sha256sum ./*.tgz | cut -d ' ' -f1 | grep -Fx "$QUALIFIED_SHA256"
 
       - name: Install release artifact
         run: npm install --ignore-scripts --prefix /tmp/kinship-release-consumer /tmp/kinship-release-package/*.tgz
@@ -83,11 +100,7 @@ jobs:
 
       - name: Consume release artifact
         working-directory: /tmp/kinship-release-consumer
-        run: >-
-          node --input-type=module --eval
-          "import { Kinship } from '@naviary-sanctuary/kinship';
-          const result = new Kinship([{ id: 'bird' }]).build();
-          if (!result.ok || result.graph.nodes.length !== 1) process.exit(1);"
+        run: node consumer.mts
 
       - name: Publish stable release with trusted provenance
         if: ${{ !github.event.release.prerelease }}

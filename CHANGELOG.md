@@ -1,8 +1,24 @@
 # Changelog
 
 All notable changes are documented here. This project follows Semantic
-Versioning, with the usual pre-1.0 allowance for breaking changes in minor
-versions.
+Versioning.
+
+## [1.0.0-rc.2] - Qualification build
+
+- Limit focused results to 1 MiB of compact UTF-8 JSON by default and focused topology IDs to 256 UTF-8 bytes.
+- End focused calls on the request deadline or caller abort even when a source ignores its signal.
+- Qualify the packed artifact against MySQL 8.4.7 under sustained mixed load and concurrent writes, with separate database timeout and connection-loss drills.
+
+## [1.0.0-rc.1] - Release candidate
+
+- Added bounded, generation-by-generation pedigree reads through
+  `Kinship.focus()`, with source cancellation, an individual budget and
+  explicit metadata for parent references at the traversal boundary.
+- Preserved the 0.2.1 bulk API and graph schema version 1 while reducing
+  temporary allocations in graph and family assembly.
+- Added workload measurements for million-record indexed sources, deep and wide
+  graphs, high fan-out, and cyclic input. CI also tests indexed reads with SQLite
+  and executes the packed TypeScript consumer.
 
 ## [0.2.1] - 2026-11-29
 
