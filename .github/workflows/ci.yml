@@ -103,6 +103,23 @@ jobs:
       - name: Run Node.js package smoke test
         run: bun run test:node
 
+      - name: Exercise indexed storage and verify production workloads
+        if: matrix.node-version == 24
+        run: |
+          node tests/sqlite-focus.mjs > "$RUNNER_TEMP/sqlite.json"
+          node benchmarks/production.mjs > "$RUNNER_TEMP/performance.json"
+          cat "$RUNNER_TEMP/sqlite.json" "$RUNNER_TEMP/performance.json"
+
+      - name: Save workload measurements
+        if: matrix.node-version == 24
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kinship-performance
+          path: |
+            ${{ runner.temp }}/performance.json
+            ${{ runner.temp }}/sqlite.json
+          if-no-files-found: error
+
   package:
     name: Packed artifact
     runs-on: ubuntu-latest
@@ -159,8 +176,11 @@ jobs:
 
       - name: Consume packed artifact
         working-directory: /tmp/kinship-package-consumer
-        run: >-
-          node --input-type=module --eval
-          "import { Kinship } from '@naviary-sanctuary/kinship';
-          const result = new Kinship([{ id: 'bird' }]).build();
-          if (!result.ok || result.graph.nodes.length !== 1) process.exit(1);"
+        run: node consumer.mts
+
+      - name: Save tested npm tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kinship-package
+          path: /tmp/kinship-package-smoke/*.tgz
+          if-no-files-found: error

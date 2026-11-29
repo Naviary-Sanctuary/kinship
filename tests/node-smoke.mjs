@@ -56,3 +56,17 @@ assert.deepEqual(JSON.parse(JSON.stringify(result)), result);
   assert.equal(wideResult.graph.edges.length, childCount + 2);
   assert.equal(wideResult.graph.components.length, 1);
 }
+
+{
+  const source = {
+    getByIds: (ids) => (ids.includes('target') ? [{ id: 'target', motherId: 'outside' }] : []),
+    getChildren() {
+      throw new Error('Depth zero must not read children.');
+    },
+  };
+  const focused = await Kinship.focus(source, { id: 'target', depth: 0, signal: new AbortController().signal });
+  assert.equal(focused.ok, true);
+  assert.equal(focused.graph.nodes.length, 1);
+  assert.deepEqual(focused.scope.boundaryParents, [{ individualId: 'target', field: 'motherId', parentId: 'outside' }]);
+  assert.deepEqual(focused.issues, []);
+}

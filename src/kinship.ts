@@ -1,8 +1,11 @@
 import type {
+  BuildFocusedKinshipResult,
   BuildKinshipResult,
   GraphNodeId,
+  KinshipBoundaryParent,
+  KinshipFocusOptions,
+  KinshipFocusSource,
   KinshipComponent,
-  KinshipFamilyNode,
   KinshipGraphEdge,
   KinshipGraphNode,
   KinshipIndividualNode,
@@ -11,7 +14,6 @@ import type {
   KinshipPairInput,
   KinshipParrotInput,
   ParentRole,
-  PartnerRole,
 } from './model.js';
 
 interface NormalizedParrot {
@@ -44,15 +46,6 @@ interface MutableFamily {
   hasPair: boolean;
 }
 
-interface AssembledFamily {
-  readonly node: KinshipFamilyNode;
-  readonly partners: readonly {
-    readonly individualId: string;
-    readonly role: PartnerRole;
-  }[];
-  readonly childIds: readonly string[];
-}
-
 interface LineageOrder {
   readonly lineageDepthByIndividualId: ReadonlyMap<string, number>;
   readonly cycles: readonly {
@@ -77,6 +70,274 @@ export class Kinship<
 
   constructor(input: readonly TParrot[] | KinshipInput<TParrot, TPair>) {
     this.#input = input;
+  }
+
+  /** Read one bounded biological lineage from a caller-owned, indexed data source. */
+  static async focus(source: KinshipFocusSource, options: KinshipFocusOptions): Promise<BuildFocusedKinshipResult> {
+    const { id, depth, maxIndividuals = 2_000, signal } = options ?? {};
+    if (
+      typeof id !== 'string' ||
+      !id ||
+      id !== id.trim() ||
+      !Number.isInteger(depth) ||
+      depth < 0 ||
+      depth > 32 ||
+      !Number.isInteger(maxIndividuals) ||
+      maxIndividuals < 1 ||
+      maxIndividuals > 10_000 ||
+      (signal !== undefined && typeof signal?.throwIfAborted !== 'function')
+    ) {
+      return {
+        ok: false,
+        issues: [
+          {
+            severity: 'error',
+            code: 'INVALID_INPUT',
+            message:
+              'Focus requires a non-empty, trimmed id, an integer depth of 0–32, an individual limit of 1–10,000, and an optional AbortSignal.',
+          },
+        ],
+      };
+    }
+    signal?.throwIfAborted();
+    if (typeof source?.getByIds !== 'function' || typeof source?.getChildren !== 'function') {
+      return {
+        ok: false,
+        issues: [
+          {
+            severity: 'error',
+            code: 'INVALID_FOCUS_SOURCE',
+            message: 'The focus source must implement getByIds and getChildren.',
+          },
+        ],
+      };
+    }
+
+    const overBudget = {
+      ok: false,
+      issues: [
+        {
+          severity: 'error',
+          code: 'FOCUS_LIMIT_EXCEEDED',
+          message: `The focused lineage exceeds the limit of ${maxIndividuals} individuals. Reduce the depth or increase the limit.`,
+          individualId: id,
+        },
+      ],
+    } as const;
+    const records = new Map<string, NormalizedParrot>();
+    const missing = new Set<string>();
+    const represented = new Set([id]);
+    const expandedFamilies = new Set<string>();
+    const queriedChildParents = new Set<string>();
+    const ancestorIds = new Set([id]);
+    const descendantIds = new Set([id]);
+    let invalidBatchIssues: KinshipIssue[] | undefined;
+    let ancestors = [id];
+    let descendantParents = new Set<string>();
+
+    for (let generation = 0; generation <= depth; generation++) {
+      const toRead = new Set(ancestors);
+      const nextDescendants = new Set<string>();
+      if (generation === 0) nextDescendants.add(id);
+
+      if (descendantParents.size > 0) {
+        // A child can reappear through another parent or already be a known ancestor.
+        // Reserve room for these overlaps before asking the source for one overflow sentinel.
+        let limit = maxIndividuals - represented.size + 1;
+        const expectedChildren = new Set<string>();
+        represented.forEach((knownId) => {
+          const known = records.get(knownId);
+          if (
+            known &&
+            ((known.fatherId && descendantParents.has(known.fatherId)) ||
+              (known.motherId && descendantParents.has(known.motherId)))
+          ) {
+            expectedChildren.add(knownId);
+            limit++;
+          } else if (!known && !missing.has(knownId)) {
+            limit++;
+          }
+        });
+        const children = await source.getChildren([...descendantParents].sort(), limit, signal);
+        signal?.throwIfAborted();
+        if (!Array.isArray(children) || children.length > limit) {
+          return {
+            ok: false,
+            issues: [
+              {
+                severity: 'error',
+                code: 'INVALID_FOCUS_SOURCE',
+                message: 'getChildren must return an array within the requested limit.',
+              },
+            ],
+          };
+        }
+        if (children.length === limit) return overBudget;
+        const batch = new Kinship(children).validateInput();
+        if (batch.issues.length) {
+          invalidBatchIssues = batch.issues;
+          break;
+        }
+        const inconsistent = batch.parrots.some((child) => {
+          const prior = records.get(child.id);
+          expectedChildren.delete(child.id);
+          return (
+            (!(child.fatherId && descendantParents.has(child.fatherId)) &&
+              !(child.motherId && descendantParents.has(child.motherId))) ||
+            missing.has(child.id) ||
+            (!prior &&
+              ((child.fatherId && queriedChildParents.has(child.fatherId)) ||
+                (child.motherId && queriedChildParents.has(child.motherId)))) ||
+            (prior &&
+              (prior.fatherId !== child.fatherId || prior.motherId !== child.motherId || prior.gender !== child.gender))
+          );
+        });
+        if (inconsistent || expectedChildren.size) {
+          return {
+            ok: false,
+            issues: [
+              {
+                severity: 'error',
+                code: 'INVALID_FOCUS_SOURCE',
+                message: 'getChildren returned an unrelated record or contradicted an earlier read.',
+              },
+            ],
+          };
+        }
+        descendantParents.forEach((parentId) => queriedChildParents.add(parentId));
+        batch.parrots.forEach((child) => {
+          records.set(child.id, child);
+          represented.add(child.id);
+          expandedFamilies.add(child.id);
+          if (!descendantIds.has(child.id)) nextDescendants.add(child.id);
+          descendantIds.add(child.id);
+          // Both parents define the actual sibling junction. A co-parent never becomes a traversal frontier here.
+          if (child.fatherId) toRead.add(child.fatherId);
+          if (child.motherId) toRead.add(child.motherId);
+        });
+      }
+
+      toRead.forEach((individualId) => represented.add(individualId));
+      if (represented.size > maxIndividuals) return overBudget;
+      const pending = new Set(
+        [...toRead].filter((individualId) => !records.has(individualId) && !missing.has(individualId)),
+      );
+      if (pending.size > 0) {
+        const matches = await source.getByIds([...pending].sort(), signal);
+        signal?.throwIfAborted();
+        if (!Array.isArray(matches) || matches.length > pending.size) {
+          return {
+            ok: false,
+            issues: [
+              {
+                severity: 'error',
+                code: 'INVALID_FOCUS_SOURCE',
+                message: 'getByIds must return at most one record for each requested id.',
+              },
+            ],
+          };
+        }
+        const batch = new Kinship(matches).validateInput();
+        if (batch.issues.length) {
+          invalidBatchIssues = batch.issues;
+          break;
+        }
+        const unexpected = batch.parrots.some(
+          (record) =>
+            !pending.has(record.id) ||
+            (record.fatherId && queriedChildParents.has(record.fatherId)) ||
+            (record.motherId && queriedChildParents.has(record.motherId)),
+        );
+        if (unexpected) {
+          return {
+            ok: false,
+            issues: [
+              {
+                severity: 'error',
+                code: 'INVALID_FOCUS_SOURCE',
+                message: 'getByIds returned an unrequested individual or contradicted a completed child lookup.',
+              },
+            ],
+          };
+        }
+        batch.parrots.forEach((record) => records.set(record.id, record));
+        pending.forEach((individualId) => {
+          if (!records.has(individualId)) missing.add(individualId);
+        });
+      }
+      if (generation === 0 && !records.has(id)) {
+        return {
+          ok: false,
+          issues: [
+            {
+              severity: 'error',
+              code: 'FOCUS_NOT_FOUND',
+              message: 'The focus individual does not exist in the supplied source.',
+              individualId: id,
+            },
+          ],
+        };
+      }
+      if (generation === depth) break;
+
+      const nextAncestors: string[] = [];
+      ancestors.forEach((individualId) => {
+        const record = records.get(individualId);
+        if (!record) return;
+        expandedFamilies.add(individualId);
+        [record.fatherId, record.motherId].forEach((parentId) => {
+          if (parentId && !ancestorIds.has(parentId)) {
+            ancestorIds.add(parentId);
+            nextAncestors.push(parentId);
+            represented.add(parentId);
+          }
+        });
+      });
+      if (represented.size > maxIndividuals) return overBudget;
+      ancestors = nextAncestors;
+      descendantParents = nextDescendants;
+      if (!ancestors.length && !descendantParents.size) break;
+    }
+
+    if (invalidBatchIssues) {
+      // The adapter supplied malformed rows before their membership could be verified.
+      // Retain actionable field/error codes without echoing possibly unrelated data.
+      return {
+        ok: false,
+        issues: invalidBatchIssues.map(({ severity, code, field, individualId }) => ({
+          severity,
+          code,
+          message: 'The focus source returned an invalid topology record.',
+          ...(field && { field }),
+          ...(individualId && represented.has(individualId) && { individualId }),
+        })),
+      };
+    }
+    const boundaryParents: KinshipBoundaryParent[] = [];
+    const ordered = [...records.values()].sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+    const projected = ordered.map((record) => {
+      if (expandedFamilies.has(record.id)) return record;
+      (['fatherId', 'motherId'] as const).forEach((field) => {
+        const parentId = record[field];
+        if (parentId) boundaryParents.push({ individualId: record.id, field, parentId });
+      });
+      // Clip the entire parent junction: hiding just one side would fabricate a missing parent.
+      return { id: record.id, gender: record.gender };
+    });
+    if (boundaryParents.some((link) => represented.has(link.parentId))) {
+      // Multiple paths can meet at the depth boundary. Even a clipped edge must not hide a
+      // cycle or contradictory parent roles wholly within the observed individuals.
+      const observed = ordered.map((record) => ({
+        id: record.id,
+        gender: record.gender,
+        ...(record.fatherId && represented.has(record.fatherId) && { fatherId: record.fatherId }),
+        ...(record.motherId && represented.has(record.motherId) && { motherId: record.motherId }),
+      }));
+      const checked = new Kinship(observed).build();
+      if (!checked.ok) return checked;
+    }
+    const result = new Kinship(projected).build();
+    return result.ok ? { ...result, scope: { id, depth, boundaryParents } } : result;
   }
 
   build(): BuildKinshipResult {
@@ -120,8 +381,8 @@ export class Kinship<
         });
       });
 
-    const parentsByChildId = new Map<string, Set<string>>();
-    const childrenByParentId = new Map<string, Set<string>>();
+    const parentsByChildId = new Map<string, string[]>();
+    const childrenByParentId = new Map<string, string[]>();
 
     validated.parrots.forEach((parrot) => {
       const parentIds = [parrot.fatherId, parrot.motherId].filter(
@@ -129,13 +390,13 @@ export class Kinship<
       );
 
       if (parentIds.length > 0) {
-        parentsByChildId.set(parrot.id, new Set(parentIds));
+        parentsByChildId.set(parrot.id, parentIds);
       }
 
       parentIds.forEach((parentId) => {
-        const childIds = childrenByParentId.get(parentId) ?? new Set<string>();
-        childIds.add(parrot.id);
-        childrenByParentId.set(parentId, childIds);
+        const childIds = childrenByParentId.get(parentId);
+        if (childIds) childIds.push(parrot.id);
+        else childrenByParentId.set(parentId, [parrot.id]);
       });
 
       const father = parrot.fatherId ? parrotsById.get(parrot.fatherId) : undefined;
@@ -347,7 +608,8 @@ export class Kinship<
       familiesById.set(familyId, family);
     });
 
-    const lineageOrder = this.orderLineageDepths([...individualIds].sort(), parentsByChildId, childrenByParentId);
+    const orderedIndividualIds = [...individualIds].sort();
+    const lineageOrder = this.orderLineageDepths(orderedIndividualIds, parentsByChildId, childrenByParentId);
     lineageOrder.cycles.forEach((cycle) => {
       issues.push({
         severity: 'error',
@@ -366,18 +628,13 @@ export class Kinship<
       return { ok: false, issues: sortedIssues };
     }
 
-    const individualNodeIdByIndividualId = [...individualIds].reduce<Map<string, GraphNodeId>>(
-      (nodeIds, individualId) => {
-        nodeIds.set(individualId, `individual:${JSON.stringify(individualId)}`);
-        return nodeIds;
-      },
-      new Map(),
-    );
-
-    const individualNodes = [...individualIds].sort().map<KinshipIndividualNode>((individualId) => {
+    const individualNodeIdByIndividualId = new Map<string, GraphNodeId>();
+    const nodes: KinshipGraphNode[] = orderedIndividualIds.map<KinshipIndividualNode>((individualId) => {
       const parrot = parrotsById.get(individualId);
+      const id = `individual:${JSON.stringify(individualId)}`;
+      individualNodeIdByIndividualId.set(individualId, id);
       return {
-        id: individualNodeIdByIndividualId.get(individualId)!,
+        id,
         kind: 'individual',
         individualId,
         resolution: parrot ? 'resolved' : 'unresolved',
@@ -386,77 +643,44 @@ export class Kinship<
       };
     });
 
-    const assembledFamilies = [...familiesById.values()]
+    const edges: KinshipGraphEdge[] = [];
+    [...familiesById.values()]
       .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-      .map<AssembledFamily>((family) => {
-        const partners = (
-          [
-            family.maleId
-              ? {
-                  role: 'male' as const,
-                  individualId: family.maleId,
-                }
-              : undefined,
-            family.femaleId
-              ? {
-                  role: 'female' as const,
-                  individualId: family.femaleId,
-                }
-              : undefined,
-          ] as const
-        ).filter(
-          (
-            partner,
-          ): partner is {
-            readonly role: PartnerRole;
-            readonly individualId: string;
-          } => partner !== undefined,
-        );
-
-        const lineageDepth = partners.reduce(
-          (highestDepth, partner) =>
-            Math.max(highestDepth, lineageOrder.lineageDepthByIndividualId.get(partner.individualId) ?? 0),
-          0,
-        );
-
-        return {
-          node: {
-            id: family.id,
-            kind: 'family',
-            pairIds: [...family.pairIds].sort(),
-            origin: family.hasParentage && family.hasPair ? 'both' : family.hasParentage ? 'parentage' : 'pair',
-            missingParentRoles: [...family.missingParentRoles].sort(),
-            lineageDepth,
-          },
-          partners,
-          childIds: [...family.childIds].sort(),
-        };
-      });
-
-    const edges = assembledFamilies
-      .reduce<KinshipGraphEdge[]>((familyEdges, family) => {
-        family.partners.forEach((partner) => {
-          familyEdges.push({
-            id: `edge:${JSON.stringify(['partner', partner.individualId, family.node.id])}`,
+      .forEach((family) => {
+        let lineageDepth = 0;
+        (['male', 'female'] as const).forEach((role) => {
+          const individualId = role === 'male' ? family.maleId : family.femaleId;
+          if (!individualId) return;
+          lineageDepth = Math.max(lineageDepth, lineageOrder.lineageDepthByIndividualId.get(individualId) ?? 0);
+          edges.push({
+            id: `edge:${JSON.stringify(['partner', individualId, family.id])}`,
             kind: 'partner',
-            sourceNodeId: individualNodeIdByIndividualId.get(partner.individualId)!,
-            targetNodeId: family.node.id,
-            role: partner.role,
+            sourceNodeId: individualNodeIdByIndividualId.get(individualId)!,
+            targetNodeId: family.id,
+            role,
           });
         });
+
+        nodes.push({
+          id: family.id,
+          kind: 'family',
+          // Pair records are normalized in ID order before families are assembled.
+          pairIds: family.pairIds,
+          origin: family.hasParentage && family.hasPair ? 'both' : family.hasParentage ? 'parentage' : 'pair',
+          missingParentRoles: family.missingParentRoles,
+          lineageDepth,
+        });
         family.childIds.forEach((childId) => {
-          familyEdges.push({
-            id: `edge:${JSON.stringify(['child', family.node.id, childId])}`,
+          edges.push({
+            id: `edge:${JSON.stringify(['child', family.id, childId])}`,
             kind: 'child',
-            sourceNodeId: family.node.id,
+            sourceNodeId: family.id,
             targetNodeId: individualNodeIdByIndividualId.get(childId)!,
           });
         });
-        return familyEdges;
-      }, [])
-      .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+      });
+    edges.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
 
-    const nodes: readonly KinshipGraphNode[] = [...individualNodes, ...assembledFamilies.map((family) => family.node)];
     const componentAssignment = this.assignComponents(nodes, edges);
 
     const sortedIssues = issues
@@ -773,11 +997,11 @@ export class Kinship<
 
   private orderLineageDepths(
     individualIds: readonly string[],
-    parentsByChildId: ReadonlyMap<string, ReadonlySet<string>>,
-    childrenByParentId: ReadonlyMap<string, ReadonlySet<string>>,
+    parentsByChildId: ReadonlyMap<string, readonly string[]>,
+    childrenByParentId: ReadonlyMap<string, readonly string[]>,
   ): LineageOrder {
     const remainingParentCount = individualIds.reduce<Map<string, number>>((counts, individualId) => {
-      counts.set(individualId, parentsByChildId.get(individualId)?.size ?? 0);
+      counts.set(individualId, parentsByChildId.get(individualId)?.length ?? 0);
       return counts;
     }, new Map());
     const lineageDepthByIndividualId = individualIds.reduce<Map<string, number>>((depths, individualId) => {
@@ -793,7 +1017,7 @@ export class Kinship<
       queueIndex += 1;
       processedCount += 1;
 
-      [...(childrenByParentId.get(parentId) ?? [])].sort().forEach((childId) => {
+      childrenByParentId.get(parentId)?.forEach((childId) => {
         lineageDepthByIndividualId.set(
           childId,
           Math.max(lineageDepthByIndividualId.get(childId) ?? 0, (lineageDepthByIndividualId.get(parentId) ?? 0) + 1),
@@ -887,7 +1111,7 @@ export class Kinship<
       componentIds.sort();
       if (
         componentIds.length > 1 ||
-        (componentIds[0] !== undefined && parentsByChildId.get(componentIds[0])?.has(componentIds[0]))
+        (componentIds[0] !== undefined && parentsByChildId.get(componentIds[0])?.includes(componentIds[0]))
       ) {
         cyclicComponents.push(componentIds);
       }

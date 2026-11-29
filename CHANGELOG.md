@@ -1,8 +1,18 @@
 # Changelog
 
 All notable changes are documented here. This project follows Semantic
-Versioning, with the usual pre-1.0 allowance for breaking changes in minor
-versions.
+Versioning.
+
+## [1.0.0-rc.1] - Release candidate
+
+- Added bounded, generation-by-generation pedigree reads through
+  `Kinship.focus()`, with source cancellation, an individual budget and
+  explicit metadata for parent references at the traversal boundary.
+- Preserved the 0.2.1 bulk API and graph schema version 1 while reducing
+  temporary allocations in graph and family assembly.
+- Added workload measurements for million-record indexed sources, deep and wide
+  graphs, high fan-out, and cyclic input. CI also tests indexed reads with SQLite
+  and executes the packed TypeScript consumer.
 
 ## [0.2.1] - 2026-11-29
 

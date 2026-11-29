@@ -1,6 +1,6 @@
 {
   "name": "@naviary-sanctuary/kinship",
-  "version": "0.2.1",
+  "version": "1.0.0-rc.1",
   "description": "A deterministic, renderer-neutral pedigree topology engine for Naviary.",
   "keywords": [
     "breeding",
@@ -49,10 +49,12 @@
     "check": "bun run fmt:check && bun run lint && bun run typecheck && bun run test && bun run build && bun run test:node",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "oxlint .",
-    "fmt": "oxfmt src tests .github/package-smoke/consumer.mts README.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md INTEROPERABILITY.md package.json tsconfig.json tsconfig.build.json .oxfmtrc.json .oxlintrc.json",
+    "fmt": "oxfmt src tests benchmarks .github/package-smoke/consumer.mts README.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md INTEROPERABILITY.md package.json tsconfig.json tsconfig.build.json .oxfmtrc.json .oxlintrc.json",
     "fmt:check": "bun run fmt --check",
     "test": "bun test",
     "test:node": "node tests/node-smoke.mjs",
+    "test:sqlite": "node tests/sqlite-focus.mjs",
+    "bench:production": "bun run build && node benchmarks/production.mjs",
     "build": "node --eval \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "prepack": "bun run build",
     "prepublishOnly": "bun run check"

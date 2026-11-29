@@ -50,6 +50,11 @@ jobs:
       - name: Run release gate
         run: bun run check
 
+      - name: Check indexed storage and workload budgets
+        run: |
+          bun run test:sqlite
+          node benchmarks/production.mjs
+
       - name: Pack release artifact
         run: |
           mkdir -p /tmp/kinship-release-package
@@ -83,11 +88,7 @@ jobs:
 
       - name: Consume release artifact
         working-directory: /tmp/kinship-release-consumer
-        run: >-
-          node --input-type=module --eval
-          "import { Kinship } from '@naviary-sanctuary/kinship';
-          const result = new Kinship([{ id: 'bird' }]).build();
-          if (!result.ok || result.graph.nodes.length !== 1) process.exit(1);"
+        run: node consumer.mts
 
       - name: Publish stable release with trusted provenance
         if: ${{ !github.event.release.prerelease }}
